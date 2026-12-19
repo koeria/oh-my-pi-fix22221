@@ -1042,6 +1042,21 @@ impl crate::bash::Host for PiHost {
 		};
 		let streams = Arc::new(PipeTaps::new());
 		let output = streams.open_output();
+		// A nested unit inherits its parent's captured stdout/stderr: the parent
+		// already taps the descriptors the child would write to, so a separate
+		// capture would split the parent's stream 0 output — the bytes of inner
+		// commands behind `wait` (`(A & B & wait) &`) would land in the child's
+		// own short-lived record instead of the job the host observes. Track the
+		// child without rewiring; only a top-level unit gets its own capture.
+		if unit.parent.is_some() {
+			return match self.units.start(unit, origin, Arc::clone(&streams), output) {
+				Ok(Some(token)) => {
+					UnitAdmission::Tracked { token, io: UnitIo { stdout: None, stderr: None } }
+				},
+				Ok(None) => UnitAdmission::Untracked,
+				Err(message) => UnitAdmission::Refused { message },
+			};
+		}
 		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
 		let mut forward = UnitForward::default();
 		let mut make = |fd| -> io::Result<UnitFile> {
