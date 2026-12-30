@@ -8819,7 +8819,7 @@ fn process_file(
 		// touches the (cancel-aware) stdin reader, so poll the host cancel
 		// flag here to keep long file runs abortable.
 		if host.is_cancelled() {
-			break;
+			return Err(interrupted());
 		}
 		context.line_number += 1;
 		context.substitution_made = false;
@@ -8869,6 +8869,10 @@ fn process_file(
 					// Branch to the specified label or end if none is given.
 					let target = extract_variant!(command, BranchTarget);
 					if target.is_some() {
+						// A script can loop without reading: `:a;ba`.
+						if host.is_cancelled() {
+							return Err(interrupted());
+						}
 						// New command to execute
 						current.clone_from(target);
 						continue;
@@ -8914,6 +8918,9 @@ fn process_file(
 					if let Some(pos) = memchr(separator, pattern.as_bytes()) {
 						let (s, _) = pattern.fields_mut();
 						s.drain(..=pos);
+						if host.is_cancelled() {
+							return Err(interrupted());
+						}
 						current.clone_from(&commands);
 						continue;
 					}
@@ -9054,6 +9061,9 @@ fn process_file(
 					let target = extract_variant!(command, BranchTarget);
 					context.substitution_made = false;
 					if target.is_some() {
+						if host.is_cancelled() {
+							return Err(interrupted());
+						}
 						// New command to execute
 						current.clone_from(target);
 						continue;
@@ -9117,8 +9127,18 @@ fn process_file(
 			break;
 		}
 	}
+	// A cancelled read can look like the end of the input.
+	if host.is_cancelled() {
+		return Err(interrupted());
+	}
 
 	Ok(())
+}
+
+/// Ends a cancelled run. It must be an error: `-i` puts the output it has in
+/// the file's place otherwise, and the rest of the file is lost.
+fn interrupted() -> SedError {
+	SedError::new(4, "interrupted")
 }
 
 /// Finish a pending `N` when there is no next record; `n` printed its pattern
@@ -11671,4 +11691,36 @@ mod tests {
 		crate::host::run_util::<Sed>(&["p"], "x\n", dir.path());
 		assert_eq!(std::fs::read_to_string(dir.path().join("out")).unwrap(), "");
 	}
+
+
+	/// Failure mode: a cancelled `sed -i` put the lines it had written in
+	/// the file's place, and a script that branches without reading never
+	/// noticed the cancel.
+	#[test]
+	fn a_cancelled_in_place_edit_ends_and_leaves_the_file() {
+		let text = "one\ntwo\nthree\n";
+		for script in ["s/o/0/", ":a;ba", ":a;s/o/o/;ta", "s/^/x\\n/;D"] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("file");
+			std::fs::write(&path, text).unwrap();
+			let (mut host, _capture) = crate::host::Host::for_test("sed", "", dir.path());
+			let cancel = host.cancel_flag_for_test();
+			let loops = script != "s/o/0/";
+			cancel.store(!loops, std::sync::atomic::Ordering::Relaxed);
+			let (done, ended) = std::sync::mpsc::channel();
+			std::thread::spawn(move || {
+				let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-i", script, "file"]).unwrap();
+				let _ = done.send(crate::host::run_caught::<Sed>(parsed, &mut host));
+			});
+			if loops {
+				assert!(ended.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "{script}");
+				cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+			}
+			let code = ended.recv_timeout(std::time::Duration::from_secs(10));
+			assert_eq!(code, Ok(4), "{script}");
+			assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{script}");
+			assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{script}: temporary file left");
+		}
+	}
+
 }

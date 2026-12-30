@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling an embedded `sed` branch loop now stops execution without replacing an in-place edited file with partial output ([#25084](https://github.com/can1357/oh-my-pi/issues/25084)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
